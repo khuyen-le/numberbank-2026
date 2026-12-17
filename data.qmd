@@ -82,6 +82,23 @@ weber = source.weber
 // dataset preview panel, built into the "Datasets" filter below -----------
 dp_raw = source.dp
 
+// ManyNumbers subjects are <SITE>_<PID> (data/process_numberbank.R), and a
+// site ID has no "_" (site export file names start with <SITE>_), so a
+// child's lab is everything before the first "_"
+mn_site = subject_id => String(subject_id).split("_")[0]
+
+// what the Datasets filter selects a row by: its dataset, or for ManyNumbers
+// its lab ("ManyNumbers/<SITE>")
+dataset_key = d => d.dataset_id === "ManyNumbers" ? `ManyNumbers/${mn_site(d.subject_id)}` : d.dataset_id
+
+// ManyNumbers labs, with their number of children in any task
+mn_sites = d3.rollups(
+    [...kl, ...ams, ...vm].filter(d => d.dataset_id === "ManyNumbers"),
+    v => new Set(v.map(d => d.subject_id)).size,
+    d => mn_site(d.subject_id))
+  .map(([site, n]) => ({ site, key: `ManyNumbers/${site}`, n }))
+  .sort((a, b) => d3.ascending(a.site, b.site))
+
 dp_pct = (part, whole) => whole > 0 ? Math.round((part / whole) * 100) : 0
 
 dp_datasets = dp_raw.map(r => {
@@ -104,6 +121,7 @@ dp_datasets = dp_raw.map(r => {
     nWithAms: r.n_with_ams, 
     nWithVm: r.n_with_vm, 
     isLiveImport: r.dataset_id === "ManyNumbers",
+    sites: r.dataset_id === "ManyNumbers" ? mn_sites : [],
     kl: { pre: dp_pct(r.n_pre, c), subset: dp_pct(r.n_subset, c), cp: dp_pct(r.n_cp, c) },
   };
 })
@@ -135,6 +153,12 @@ html`<style>
   .dp-row-title-btn:hover .dp-row-title { color: #556b00; }
   .dp-row-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
   .dp-row-sub { font-size: 0.68rem; color: #8a8f96; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+  .dp-sites { list-style: none; margin: 0; padding: 0 0 0.25rem 1.45rem; }
+  .dp-site-row { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 0.4rem;
+                 padding: 0.15rem 0.4rem; }
+  .dp-site-row:hover { background: #cecece; }
+  .dp-site-row input[type="checkbox"] { accent-color: #859900; width: 12px; height: 12px; margin: 0; }
+  .dp-sites-label { font-size: 0.66rem; color: #8a8f96; padding: 0 0.4rem; }
   .dp-microbar { display: flex; width: 30px; height: 6px; border-radius: 999px; overflow: hidden;
                  border: 1px solid #dee2e6; flex: none; }
   .dp-microbar span { display: block; height: 100%; }
@@ -197,7 +221,7 @@ function dp_expandContent(d) {
 
   const liveNote = d.isLiveImport
     ? html`<div class="dp-note live"><strong>Live import.</strong> Grows automatically as new
-        ManyNumbers site submissions arrive — currently ${d.n} participants across ${d.countries.length} sites.</div>`
+        ManyNumbers site submissions arrive — currently ${d.n} participants from ${d.sites.length} ${d.sites.length === 1 ? "lab" : "labs"}.</div>`
     : "";
 
   const trialFact = d.hasTrialData
@@ -248,10 +272,12 @@ function withAllNoneButtons(view, allValues) {
 }
 
 // custom Observable view: either the checkbox or the study's title toggles
-// whether that dataset_id is included in the real filters below
-// (klf/trf/hcf), exactly like the Inputs.select this replaces. A separate
-// "Study details" button expands an inline preview, accordion-style,
-// without changing what's included.
+// whether that dataset is included in the real filters below (klf/trf/hcf),
+// exactly like the Inputs.select this replaces. A separate "Details" button
+// expands an inline preview, accordion-style, without changing what's
+// included. A dataset with labs (ManyNumbers) has a checkbox per lab under
+// it: the value holds the labs' keys ("ManyNumbers/<SITE>", see dataset_key)
+// instead of the dataset's id, and its own checkbox selects all or none.
 function datasetPicker(datasets, defaultIds) {
   const root = html`<div class="dp-wrap"></div>`;
   const included = new Set(defaultIds);
@@ -270,8 +296,12 @@ function datasetPicker(datasets, defaultIds) {
   // the search box currently narrows the visible rows down to
   const allBtn = html`<button type="button" class="filter-allnone-btn">All</button>`;
   const noneBtn = html`<button type="button" class="filter-allnone-btn">None</button>`;
+  // what including a dataset adds to the value: its labs, or itself
+  const keysOf = d => d.sites.length ? d.sites.map(s => s.key) : [d.id];
+  const nIncluded = () => datasets.filter(d => keysOf(d).some(k => included.has(k))).length;
+
   allBtn.addEventListener("click", () => {
-    for (const d of datasets) included.add(d.id);
+    for (const d of datasets) for (const k of keysOf(d)) included.add(k);
     render();
     notify();
   });
@@ -286,24 +316,33 @@ function datasetPicker(datasets, defaultIds) {
     const q = search.value.trim().toLowerCase();
     const filtered = datasets.filter(d => {
       if (!q) return true;
-      const hay = [d.title, d.id, ...d.languages, ...d.countries].join(" ").toLowerCase();
+      const hay = [d.title, d.id, ...d.languages, ...d.countries, ...d.sites.map(s => s.site)].join(" ").toLowerCase();
       return hay.includes(q);
     });
 
-    countLabel.textContent = `${included.size} of ${datasets.length} included`;
+    countLabel.textContent = `${nIncluded()} of ${datasets.length} included`;
     list.replaceChildren();
 
     for (const d of filtered) {
       const li = html`<li class="dp-item"></li>`;
 
       const cb = html`<input type="checkbox">`;
-      cb.checked = included.has(d.id);
       cb.ariaLabel = `Include ${d.title}`;
+      const siteCbs = [];
 
-      function setIncluded(isIncluded) {
-        cb.checked = isIncluded;
-        if (isIncluded) included.add(d.id); else included.delete(d.id);
-        countLabel.textContent = `${included.size} of ${datasets.length} included`;
+      // the dataset's checkbox: checked when all its labs are, and
+      // "partly checked" when only some are
+      function showChecked() {
+        const n = keysOf(d).filter(k => included.has(k)).length;
+        cb.checked = n > 0 && n === keysOf(d).length;
+        cb.indeterminate = n > 0 && !cb.checked;
+        for (const [s, scb] of siteCbs) scb.checked = included.has(s.key);
+        countLabel.textContent = `${nIncluded()} of ${datasets.length} included`;
+      }
+
+      function setIncluded(isIncluded, keys = keysOf(d)) {
+        for (const k of keys) if (isIncluded) included.add(k); else included.delete(k);
+        showChecked();
         notify();
       }
 
@@ -329,6 +368,26 @@ function datasetPicker(datasets, defaultIds) {
       row.append(cb, titleBtn, microBar, detailsBtn);
 
       li.append(row);
+
+      if (d.sites.length) {
+        const sites = html`<ul class="dp-sites" aria-label=${`${d.title} labs`}></ul>`;
+        for (const s of d.sites) {
+          const scb = html`<input type="checkbox">`;
+          scb.ariaLabel = `Include ${d.title} lab ${s.site}`;
+          scb.addEventListener("change", () => setIncluded(scb.checked, [s.key]));
+          const name = html`<button type="button" class="dp-row-title-btn">
+            <span class="dp-row-sub" style="color:#212529;font-size:0.74rem">${s.site} <span style="color:#8a8f96">· n=${s.n}</span></span>
+          </button>`;
+          name.addEventListener("click", () => setIncluded(!scb.checked, [s.key]));
+          const srow = html`<li class="dp-site-row"></li>`;
+          srow.append(scb, name);
+          sites.append(srow);
+          siteCbs.push([s, scb]);
+        }
+        li.append(html`<div class="dp-sites-label" style="padding-left:1.85rem">Labs</div>`, sites);
+      }
+      showChecked();
+
       if (expandedId === d.id) li.append(dp_expandContent(d));
 
       list.append(li);
@@ -414,7 +473,7 @@ viewof countries = withAllNoneButtons(Inputs.select(country_vals, {label: "Count
 // dataset filter -- checkbox list with an inline per-study preview
 // (dp_datasets/datasetPicker are defined above, before the sidebar)
 dataset_vals = Array.from(new Set(kl.map(d => d.dataset_id))).sort() // options
-dataset_defs = dataset_vals // default
+dataset_defs = dataset_vals.flatMap(id => id === "ManyNumbers" ? mn_sites.map(s => s.key) : [id]) // default: all, every lab
 viewof datasets = {
   const label = html`Datasets`;
   const picker = datasetPicker(dp_datasets, dataset_defs);
@@ -436,7 +495,7 @@ viewof datasets = {
 // so those rows aren't lost there.)
 klf = kl.filter(d => langs.includes(d.language_countries))
         .filter(d => countries.includes(d.country_languages))
-        .filter(d => datasets.includes(d.dataset_id))
+        .filter(d => datasets.includes(dataset_key(d)))
         .filter(d => kls.includes(d.kl))
         .filter(d => methods.includes(d.method))
         .filter(d => d.age >= ages[0] && d.age <= ages[1])
@@ -462,6 +521,17 @@ function downloadText(filename, text, mime = "text/plain") {
   URL.revokeObjectURL(url);
 }
 
+// the Datasets filter in R: ManyNumbers labs, when only some are selected,
+// by the start of subject_id (<SITE>_<PID>), as dataset_key does
+function datasetFilterR() {
+  const plain = datasets.filter(k => !k.startsWith("ManyNumbers/"));
+  const sites = datasets.filter(k => k.startsWith("ManyNumbers/")).map(k => k.slice("ManyNumbers/".length));
+  if (!sites.length) return `filter(dataset_id %in% ${rVec(plain)})`;
+  if (sites.length === mn_sites.length) return `filter(dataset_id %in% ${rVec([...plain, "ManyNumbers"].sort())})`;
+  return `filter(dataset_id %in% ${rVec(plain)} |
+         (dataset_id == "ManyNumbers" & sub("_.*", "", subject_id) %in% ${rVec(sites)}))`;
+}
+
 // R character-vector literal from an array of strings
 function rVec(values) {
   const esc = s => `"${String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
@@ -476,7 +546,7 @@ function buildFilterRCode(baseVar, extraLines = []) {
   const lines = [
     `filter(language_countries %in% ${rVec(langs)})`,
     `filter(country_languages %in% ${rVec(countries)})`,
-    `filter(dataset_id %in% ${rVec(datasets)})`,
+    datasetFilterR(),
     `filter(kl %in% ${rVec(kls)})`,
     `filter(method %in% ${rVec(methods)})`,
     `filter(age >= ${ages[0]}, age <= ${ages[1]})`,
@@ -804,7 +874,7 @@ tr_found ? Plot.plot({
 ```{ojs}
 trf = tr.filter(d => langs.includes(d.language_countries))
         .filter(d => countries.includes(d.country_languages))
-        .filter(d => datasets.includes(d.dataset_id))
+        .filter(d => datasets.includes(dataset_key(d)))
         .filter(d => kls.includes(d.kl))
         .filter(d => methods.includes(d.method))
         .filter(d => d.age >= ages[0] && d.age <= ages[1])
@@ -884,7 +954,7 @@ tr_found ? Plot.plot({
 // same-shaped filters on amsf/vmf below.
 hcf = kl.filter(d => langs.includes(d.language_countries))
         .filter(d => countries.includes(d.country_languages))
-        .filter(d => datasets.includes(d.dataset_id))
+        .filter(d => datasets.includes(dataset_key(d)))
         .filter(d => kls.includes(d.kl))
         .filter(d => methods.includes(d.method))
         .filter(d => d.age >= ages[0] && d.age <= ages[1])
@@ -1021,7 +1091,7 @@ amsf = ams.filter(d => kls.includes(d.kl))
           .filter(d => langs.includes(d.language_countries))
           .filter(d => langs.includes(d.language_countries))
           .filter(d => countries.includes(d.country_languages))
-          .filter(d => datasets.includes(d.dataset_id))
+          .filter(d => datasets.includes(dataset_key(d)))
           .filter(d => d.age >= ages[0] && d.age <= ages[1])
 
 ams_found = amsf.length > 0
@@ -1030,7 +1100,7 @@ ams_found = amsf.length > 0
 weberf = weber.filter(d => kls.includes(d.kl))
               .filter(d => langs.includes(d.language_countries))
               .filter(d => countries.includes(d.country_languages))
-              .filter(d => datasets.includes(d.dataset_id))
+              .filter(d => datasets.includes(dataset_key(d)))
               .filter(d => d.age >= ages[0] && d.age <= ages[1])
 ```
 
@@ -1225,7 +1295,7 @@ ams_kl_found ? Plot.plot({
 ```{ojs}
 vmf = vm.filter(d => langs.includes(d.language_countries))
         .filter(d => countries.includes(d.country_languages))
-        .filter(d => datasets.includes(d.dataset_id))
+        .filter(d => datasets.includes(dataset_key(d)))
         .filter(d => kls.includes(d.kl))
         .filter(d => d.age >= ages[0] && d.age <= ages[1])
 
