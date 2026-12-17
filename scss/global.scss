@@ -44,3 +44,61 @@ figure > h2 {
   margin-bottom: 0;
   font-size: 1rem;
 }
+// data version switcher below all of the page's plots (as on the LEVANTE
+// datapage): its inputs in a row
+.data-source {
+  padding: 0.5em 1em;
+  margin-top: 1em;
+}
+
+.data-source .data-source-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  column-gap: 1.5em;
+  row-gap: 0.5em;
+  font-size: 0.85em;
+  margin-top: 0.5em;
+
+  label {
+    width: auto !important;
+  }
+
+  // inputs only as wide as their contents, rather than the default input width
+  form, select {
+    width: auto !important;
+  }
+
+  select {
+    min-width: 10em;
+  }
+
+  // load status: no margin, so that the row's height doesn't change with it
+  p {
+    margin: 0;
+  }
+}
+
+// the switcher's buttons in the site's green, like the export buttons, so
+// they stand out from the grey panel
+.data-source .data-source-inputs button {
+  background: #859900;
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  padding: 0.35em 1em;
+  font-weight: 600;
+  cursor: pointer;
+
+  &:hover:not(:disabled) { background: #6e8000; }
+  &:disabled { background: #c3cc8a; color: #fff; cursor: not-allowed; }
+}
+
+// shown at the top of the sidebar while private data is loaded
+.private-warning {
+  font-size: 0.8rem;
+  background: #fff3cd;
+  border: 1px solid #e0c36a;
+  border-radius: 4px;
+  padding: 0.4em 0.6em;
+}

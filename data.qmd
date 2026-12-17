@@ -6,513 +6,42 @@ grid:
 ---
 
 ```{r}
-library(dplyr)
-library(stringr)
-library(forcats)
-library(glue)
-```
-
-```{r}
-# source("load_data.R")
-dataset <- redivis::user("datapages")$dataset("Numberbank")
-hc <- dataset$table("highest count")$to_tibble()
-kld <- dataset$table("knower level")$to_tibble()
-td <- dataset$table("trials")$to_tibble()
-```
-
-```{r import manynumbers give-n}
-# ManyNumbers Give-N import --------------------------------------------------
-# Raw per-participant site exports arrive in pairs, named like:
-#   {site}_{participant}_{qualtrics_id}_longformgiventaskV##.csv  (one row per trial)
-#   {site}_{participant}_{qualtrics_id}_summary_giventaskV##.csv  (pre-computed per-query summary + KnowerLevel)
-# Point mn_giventask_dir at the folder holding all such pairs (currently just
-# the two example files in MN_code/) as more sites' data comes in. This folds
-# ManyNumbers into td's schema below as dataset_id "ManyNumbers".
-mn_giventask_dir <- "MN_simulated_data"
-
-mn_longform_files <- Sys.glob(file.path(mn_giventask_dir, "*_longformgiventaskV*.csv"))
-mn_summary_files  <- Sys.glob(file.path(mn_giventask_dir, "*_summary_giventaskV*.csv"))
-mn_demographics_files <- Sys.glob(file.path(mn_giventask_dir, "ManyNumbers_forsharing_DataEntry_*.csv"))
-
-# Read demographic file.
-# Only age (from Dem_DOB/Dem_DOT), language, country, and gender are pulled
-# in for now.
-read_mn_demographics <- function(path) {
-  raw <- read.csv(path, header = TRUE, stringsAsFactors = FALSE, check.names = FALSE)
-  raw <- raw[-c(1, 2), ] # drop the question-text + ImportId rows
-  raw |>
-    filter(trimws(ResponseId) != "") |>
-    transmute(
-      qualtrics_id = trimws(ResponseId),
-      dob = suppressWarnings(as.Date(Dem_DOB, format = "%m/%d/%y")),
-      dot = suppressWarnings(as.Date(Dem_DOT, format = "%m/%d/%y")),
-      age = as.integer(round(as.numeric(difftime(dot, dob, units = "days")) / 30.4368)), # months
-      gender = Dem_Gender,
-      language = Dem_Language,
-      country = Q10,
-      export_mtime = file.info(path)$mtime
-    )
-}
-
-# multiple exports may exist over time (new Qualtrics downloads); keep the
-# most recently exported row per response
-mn_demographics <- if (length(mn_demographics_files)) {
-  bind_rows(lapply(mn_demographics_files, read_mn_demographics)) |>
-    arrange(qualtrics_id, desc(export_mtime)) |>
-    distinct(qualtrics_id, .keep_all = TRUE) |>
-    select(-export_mtime)
+# processed tables from the latest version of datapages/numberbank-processed
+# on Redivis (built from the raw Numberbank dataset by
+# scripts/upload_processed.R -- see data/process_numberbank.R). The "Change
+# data version" panel swaps in other versions in the browser.
+#
+# Local preview (scripts/preview_local.sh): with NUMBERBANK_MN_DIR set to
+# ManyNumbers folders on this computer (comma-separated), the tables are
+# processed here instead, including that private data. Such a build must
+# never be published, so the script renders it into _preview/, and it's
+# refused on CI.
+mn_dir <- Sys.getenv("NUMBERBANK_MN_DIR")
+if (nzchar(mn_dir)) {
+  if (nzchar(Sys.getenv("CI"))) stop("NUMBERBANK_MN_DIR is for local previews only, not CI builds")
+  source("data/process_numberbank.R")
+  local <- process_numberbank(mn_dir = strsplit(mn_dir, ",")[[1]])
+  numberbank <- list(
+    tables = c(local$tables, list(kl_check = local$qc$mn_kl_qc)),
+    source = list(name = "local preview", version = paste("with ManyNumbers data from", mn_dir),
+                  raw_version = local$source$version, url = local$source$url, private = TRUE, local = TRUE)
+  )
 } else {
-  tibble(qualtrics_id = character(), age = integer(), gender = character(),
-         language = character(), country = character())
+  source("data/load_numberbank.R")
+  numberbank <- load_numberbank()
 }
-
-read_mn_longform <- function(path) {
-  read.csv(path, stringsAsFactors = FALSE) |>
-    mutate(query = suppressWarnings(as.numeric(gn_Query)),
-           response = suppressWarnings(as.numeric(gn_Response))) |>
-    filter(!is.na(query), !is.na(response)) |>
-    transmute(
-      dataset_id = "ManyNumbers",
-      subject_id = paste(gn_siteid, gn_participant, sep = "_"), 
-      qualtrics_id = trimws(gn_qualtrics_id),
-      method = "non-titrated", # fixed give-n protocol
-      query = query,
-      response = pmin(response, 10) # cap at 10, matching trial_data convention
-    )
-}
-
-# Reshape KL labels into numberbank convention
-label_to_kl <- function(label, cp_threshold = 6) {
-  kl_numeric <- suppressWarnings(as.numeric(gsub("-knower", "", label, ignore.case = TRUE)))
-  kl_numeric[tolower(label) == "pre-knower"] <- 0
-  if_else(is.na(kl_numeric), NA_character_,
-          if_else(kl_numeric >= cp_threshold, "CP-knower", paste0(kl_numeric, "-knower")))
-}
-
-label_to_kl_subset <- function(label, cp_threshold = 6) {
-  kl <- label_to_kl(label, cp_threshold)
-  case_when(
-    is.na(kl) ~ NA_character_,
-    kl == "CP-knower" ~ "CP-knower",
-    kl == "0-knower" ~ "Pre-knower",
-    .default = "Subset-knower"
-  )
-}
-
-read_mn_summary <- function(path) {
-  read.csv(path, stringsAsFactors = FALSE) |>
-    transmute(subject_id = participant, KnowerLevel)
-}
-
-mn_longform_raw <- if (length(mn_longform_files)) bind_rows(lapply(mn_longform_files, read_mn_longform)) else
-  tibble(dataset_id = character(), subject_id = character(), qualtrics_id = character(),
-         method = character(), query = integer(), response = integer())
-
-# Highest Count task, named like {site}_{participant}_{qualtrics_id}_highestcounttask.csv
-mn_hc_files <- Sys.glob(file.path(mn_giventask_dir, "*_highestcounttask.csv"))
-
-read_mn_hc <- function(path) {
-  read.csv(path, stringsAsFactors = FALSE) |>
-    transmute(
-      subject_id = paste(hc_siteid, hc_participant, sep = "_"),
-      qualtrics_id = trimws(hc_qualtrics_id),
-      hc = suppressWarnings(as.numeric(hc_highestcount))
-    ) |>
-    filter(!is.na(hc))
-}
-
-mn_hc <- if (length(mn_hc_files)) bind_rows(lapply(mn_hc_files, read_mn_hc)) else
-  tibble(subject_id = character(), qualtrics_id = character(), hc = numeric())
-
-# combines both sources so a participant who only did the Highest Count task
-# (no Give-N submission) still resolves a qualtrics_id for the demographics
-# lookup below
-mn_subject_qualtrics <- bind_rows(
-  mn_longform_raw |> distinct(subject_id, qualtrics_id),
-  mn_hc |> distinct(subject_id, qualtrics_id)
-) |> distinct(subject_id, qualtrics_id)
-
-# one KnowerLevel per participant (the summary file repeats it once per
-# query row, so take the first)
-mn_summary_kl <- if (length(mn_summary_files)) {
-  bind_rows(lapply(mn_summary_files, read_mn_summary)) |>
-    group_by(subject_id) |>
-    summarise(KnowerLevel = first(KnowerLevel), .groups = "drop")
-} else {
-  tibble(subject_id = character(), KnowerLevel = character())
-}
-
-# kld-shaped table for ManyNumbers: every subject who has either a Give-N
-# summary or a Highest Count submission (or both), same as how Numberbank's
-# own kld can have kl-only, hc-only, or both -- with age/language/country
-# merged in from demographics via qualtrics_id
-mn_kld <- full_join(mn_summary_kl, mn_hc |> select(subject_id, hc), by = "subject_id") |>
-  left_join(mn_subject_qualtrics, by = "subject_id") |>
-  left_join(mn_demographics |> select(qualtrics_id, age, language, country), by = "qualtrics_id") |>
-  transmute(
-    dataset_id = "ManyNumbers",
-    subject_id,
-    age,
-    language,
-    country,
-    method = "non-titrated",
-    kl = label_to_kl(KnowerLevel),
-    kl_subset = label_to_kl_subset(KnowerLevel),
-    hc
-  )
-
-# trial-level ManyNumbers rows also need kl/kl_subset attached (from mn_kld
-# above) -- td's own kl/kl_subset columns are what the Plots -- Items tab
-# filters trials by, so without this every ManyNumbers trial silently fails
-# that filter and never renders there, no matter how much data exists
-mn_td <- mn_longform_raw |>
-  left_join(mn_demographics |> select(qualtrics_id, age, language, country), by = "qualtrics_id") |>
-  left_join(mn_kld |> select(subject_id, kl, kl_subset), by = "subject_id") |>
-  select(dataset_id, subject_id, method, age, language, country, query, response, kl, kl_subset)
-
-# combined trial-level data: Numberbank's own td plus the newly imported
-# ManyNumbers trials, in the same shape
-td_all <- bind_rows(td, mn_td)
-
-# datasets not yet in kld at all: currently just ManyNumbers, whose kl comes
-# from mn_kld above (built from the site's own summary file) rather than the
-# recalculation below. 
-# td also has several older studies with no kld rows yet
-# (e.g. Krajcsi2018, Sarnecka2007, the Boni/Marchand/Wagner sets), we might 
-# need to address that
-new_datasets <- c("ManyNumbers")
-```
-
-```{r recalculate kl}
-source("data/kl_calc_mn.R")
-source("data/helpers/mn_gn_knowerlevel_details.R")
-
-# recalculate_kl_mn(_details) match trials into sessions by exact age, and
-# NA != NA, so give ManyNumbers rows a fake age for this call only
-# where their real (demographics-derived) age is still missing. Note
-# ManyNumbers' kl in kl_final comes from mn_kld (the summary file), not from
-# this recalculation -- this is only run so we have a from-raw-trials
-# cross-check (mn_kl_qc below) and so existing kld-tracked datasets keep
-# working exactly as before.
-td_for_recalc <- td_all |> mutate(age = if_else(dataset_id %in% new_datasets & is.na(age), -1L, age))
-kl_recalc <- recalculate_kl_mn(td_for_recalc, hc)
-kl_recalc_details <- recalculate_kl_mn_details(td_for_recalc)
-
-# QC check: does recomputing kl from raw trial responses agree with the
-# KnowerLevel the site's own summary file already gives us (the value we
-# actually use, via mn_kld)?
-mn_kl_qc <- kl_recalc |>
-  filter(dataset_id == "ManyNumbers") |>
-  select(-age) |>
-  left_join(mn_kld |> select(subject_id, kl_from_summary = kl), by = "subject_id") |>
-  mutate(kl_match = kl == kl_from_summary)
 ```
 
 ```{r}
-# replacement language values
-language_recode <- list(
-  "Arabic" = "Saudi",
-  "French" = "Français",
-  "English" = c("Anglais", "English (India)", "English (US)", "English/Portugese", "English/Spanish"),
-  "Slovenian (dual)" = "Slovenian_dual",
-  "Slovenian (non-dual)" = c("Slovenian", "Slovenian_nonDual", "Serbian/Slovenian")
-)
-
-languages_countries <- bind_rows(kld |> select(language, country), td_all |> select(language, country)) |>
-  distinct() |>
-  mutate(# recode + sort languages
-         lang = language |> fct_collapse(!!!language_recode) |> fct_relevel(sort),
-         # combination of language and country
-         language_country = paste(lang, country, sep = "\n")) |>
-  distinct(language, lang, country, language_country) |>
-  group_by(lang) |>
-  mutate(language_countries = paste(unique(country), collapse = ", "),
-         language_countries = glue("{lang} – {language_countries}")) |>
-  group_by(country) |>
-  mutate(country_languages = paste(unique(lang), collapse = ", "),
-         country_languages = glue("{country} – {country_languages}")) |>
-  ungroup()
-
-# a study/method is eligible for the recalculated knower level only if it
-# uses a non-titrated method and tests all of the numbers 1 through 6
-kl_source_eligibility <- td_all |>
-  group_by(dataset_id, method) |>
-  summarise(tests_1_to_6 = all(1:6 %in% query), .groups = "drop") |>
-  mutate(use_recalc = method == "non-titrated" & tests_1_to_6) |>
-  select(dataset_id, method, use_recalc)
-
-# some older studies were uploaded to the "trials" table (td) but were never
-# given an official row in the "knower level" table (kld) at all -- so they
-# don't show up anywhere in the knower-level plots, even though we have their
-# raw trial data. Add them to kld here using the same recalculation already
-# computed above (kl_recalc), restricted to the same eligibility rule used
-# everywhere else (kl_source_eligibility): non-titrated, and testing all of
-# 1 through 6.
-# This added 4 datasets to the list.
-kld_gap_datasets <- setdiff(unique(td$dataset_id), unique(kld$dataset_id))
-
-kld_gap_rows <- kl_recalc |>
-  filter(dataset_id %in% kld_gap_datasets) |>
-  semi_join(kl_source_eligibility |> filter(use_recalc), by = c("dataset_id", "method")) |>
-  select(dataset_id, subject_id, age, language, country, method, kl, kl_subset, hc)
-
-kld <- bind_rows(kld, kld_gap_rows)
-
-# td's own kl/kl_subset should also reflect the recalculated classification
-# when eligible, so Plots -- Items (which reads straight from
-# trial_data/td_all) stays consistent with Plots -- Knower levels (which
-# reads kl_data/kl_final) for the same trials. ManyNumbers is excluded here
-# since it already got its authoritative kl merged in from its own summary
-# files above (see mn_td) -- recomputing it from trial responses would
-# override that on-purpose choice.
-td_all <- td_all |>
-  left_join(kl_source_eligibility, by = c("dataset_id", "method")) |>
-  mutate(use_recalc = coalesce(use_recalc, FALSE) & !(dataset_id %in% new_datasets)) |>
-  left_join(
-    kl_recalc |> select(dataset_id, subject_id, age, method, kl_recalc = kl, kl_subset_recalc = kl_subset),
-    by = c("dataset_id", "subject_id", "age", "method")
-  ) |>
-  mutate(
-    kl = if_else(use_recalc & !is.na(kl_recalc), kl_recalc, kl),
-    kl_subset = if_else(use_recalc & !is.na(kl_recalc), kl_subset_recalc, kl_subset)
-  ) |>
-  select(-use_recalc, -kl_recalc, -kl_subset_recalc)
-
-# kld left untouched; kl_final swaps in the recalculated kl/kl_subset only for
-# eligible study/methods, falling back to kld's values everywhere else
-# NOTE: this only affects Piantadosi & Gibson's data, because they only ask each kid for 1 trial per number.
-kl_final <- bind_rows(
-  kld |>
-    left_join(kl_source_eligibility, by = c("dataset_id", "method")) |>
-    mutate(use_recalc = coalesce(use_recalc, FALSE)) |>
-    left_join(
-      kl_recalc |> select(dataset_id, subject_id, age, method, kl_recalc = kl, kl_subset_recalc = kl_subset),
-      by = c("dataset_id", "subject_id", "age", "method")
-    ) |>
-    mutate(
-      kl = if_else(use_recalc & !is.na(kl_recalc), kl_recalc, kl),
-      kl_subset = if_else(use_recalc & !is.na(kl_recalc), kl_subset_recalc, kl_subset)
-    ) |>
-    select(-use_recalc, -kl_recalc, -kl_subset_recalc),
-  # MN gets KL from own summary files, 
-  mn_kld
-)
-
-kl_data <- kl_final |>
-  filter(!is.na(kl) | !is.na(hc)) |> # remove rows with both kl and hc NA
-  left_join(languages_countries) |> mutate(language = lang) |> select(-lang) |>
-  arrange(language, kl, age)
-
-trial_data <- td_all |>
-  mutate(response = if_else(response > 10, 10, response)) |> # cap responses at 10
-  left_join(languages_countries) |> mutate(language = lang) |> select(-lang)
-  # mutate(# recode + sort languages
-  #        language = language |> fct_collapse(!!!language_recode) |> fct_relevel(sort),
-  #        # combination of language and country
-  #        language_country = paste(language, country, sep = "\n"))
-```
-
-```{r import manynumbers ams+vm}
-# ManyNumbers Dot Comparison (AMS) + Visual Memory (VM) import --------------
-# Raw per-participant site exports are named like:
-#   {site}_{participant}_{id}_amstaskorganizedfile.csv  (one row per AMS trial)
-#   {site}_{participant}_{id}_vmtaskorganizedfile.csv   (one row per VM trial)
-# Unlike the Give-N/demographics files, these carry their own age/language
-# columns directly (age_years/age_months/Language) and have no qualtrics id
-# of their own -- see manynumbers_datadictionary_030326_V01.pdf. Country
-# isn't part of either file, so it's backfilled from the Give-N demographics
-# import above where the same subject_id also has a Give-N submission; a
-# subject with AMS/VM data but no Give-N/demographics (e.g. a lone AMS-only
-# submission) will end up with country = NA and so won't match any
-# country/language sidebar filter.
-mn_ams_files <- Sys.glob(file.path(mn_giventask_dir, "*_amstaskorganizedfile.csv"))
-mn_vm_files  <- Sys.glob(file.path(mn_giventask_dir, "*_vmtaskorganizedfile.csv"))
-
-read_mn_ams <- function(path) {
-  read.csv(path, stringsAsFactors = FALSE) |>
-    filter(block %in% c("block1", "block2", "block3")) |> # experimental trials only, drop sample/practice
-    transmute(
-      dataset_id = "ManyNumbers",
-      subject_id = paste(SiteID, participant, sep = "_"),
-      age = suppressWarnings(as.numeric(age_months)),
-      language = Language,
-      numRatio = suppressWarnings(as.numeric(numRatio)),
-      accuracy = suppressWarnings(as.numeric(accuracy)),
-      rt = suppressWarnings(as.numeric(rt))
-    ) |>
-    filter(!is.na(accuracy))
-}
-
-read_mn_vm <- function(path) {
-  read.csv(path, stringsAsFactors = FALSE) |>
-    transmute(
-      dataset_id = "ManyNumbers",
-      subject_id = paste(SiteID, participant, sep = "_"),
-      age = suppressWarnings(as.numeric(age_months)),
-      language = Language,
-      clicks = suppressWarnings(as.numeric(clicks)),
-      accuracy = suppressWarnings(as.numeric(accuracy)),
-      rt = suppressWarnings(as.numeric(rt))
-    ) |>
-    filter(!is.na(accuracy))
-}
-
-mn_ams_raw <- if (length(mn_ams_files)) bind_rows(lapply(mn_ams_files, read_mn_ams)) else
-  tibble(dataset_id = character(), subject_id = character(), age = numeric(),
-         language = character(), numRatio = numeric(), accuracy = numeric(), rt = numeric())
-
-mn_vm_raw <- if (length(mn_vm_files)) bind_rows(lapply(mn_vm_files, read_mn_vm)) else
-  tibble(dataset_id = character(), subject_id = character(), age = numeric(),
-         language = character(), clicks = numeric(), accuracy = numeric(), rt = numeric())
-
-# country + knower level backfilled by subject_id from the Give-N import
-# above (mn_subject_qualtrics/mn_demographics/mn_kld); a subject with no
-# Give-N submission gets NA for both, same caveat as above for country
-mn_subject_country <- mn_subject_qualtrics |>
-  left_join(mn_demographics |> select(qualtrics_id, country), by = "qualtrics_id") |>
-  distinct(subject_id, country)
-
-mn_subject_kl <- mn_kld |> distinct(subject_id, kl, kl_subset)
-
-# split the (language, country) lookup in two so a subject with no country
-# (no matching Give-N submission to backfill it from) still resolves a
-# recoded language/language_countries -- language_countries is aggregated
-# per language across all its countries, so it doesn't actually need country
-# to be known. Only language_country/country_languages genuinely require it
-# and stay NA without one.
-lang_lookup <- languages_countries |> distinct(language, lang, language_countries)
-country_lookup <- languages_countries |> distinct(language, country, language_country, country_languages)
-
-attach_mn_lookups <- function(df) {
-  df |>
-    left_join(mn_subject_country, by = "subject_id") |>
-    left_join(mn_subject_kl, by = "subject_id") |>
-    left_join(lang_lookup, by = "language") |>
-    left_join(country_lookup, by = c("language", "country")) |>
-    mutate(language = lang) |>
-    select(-lang)
-}
-
-ams_data <- mn_ams_raw |> attach_mn_lookups()
-vm_data <- mn_vm_raw |> attach_mn_lookups()
-```
-
-```{r}
-td_subjects <- td |> distinct(dataset_id, subject_id)
-kld_subjects <- kld |> distinct(dataset_id, subject_id)
-
-# in td but not in kld
-only_in_td <- td_subjects |> anti_join(kld_subjects, by = c("dataset_id", "subject_id"))
-
-# in kld but not in td
-only_in_kld <- kld_subjects |> anti_join(td_subjects, by = c("dataset_id", "subject_id"))
-
-# combined, labeled with which dataset each came from
-diff_subjects <- bind_rows(
-  only_in_td |> mutate(in_dataset = "td_only"),
-  only_in_kld |> mutate(in_dataset = "kld_only")
-)
-```
-
-```{r compare with existing kld}
-# subjects present in both
-comparison <- kld |>
-  select(dataset_id, subject_id, age, method, kl_kld = kl, kl_subset_kld = kl_subset) |>
-  inner_join(
-    kl_recalc |> select(dataset_id, subject_id, age, method, kl_recalc = kl, kl_subset_recalc = kl_subset),
-    by = c("dataset_id", "subject_id", "age", "method")
-  )
-
-# subjects missing from one side or the other
-only_in_kld <- kld |> anti_join(kl_recalc, by = c("dataset_id", "subject_id", "age", "method"))
-only_in_recalc <- kl_recalc |> anti_join(kld, by = c("dataset_id", "subject_id", "age", "method"))
-
-# the actual disagreements, for closer inspection
-mismatches <- comparison |> filter(kl_kld != kl_recalc)
-```
-
-```{r}
-library(tidyr)
-# long format: one row per study x method x number, with trial count
-study_query_summary <- td_all |>
-  count(dataset_id, method, query, name = "n_trials") |>
-  arrange(dataset_id, method, query)
-
-# wide format: one row per study x method, one column per number asked
-study_query_wide <- study_query_summary |>
-  pivot_wider(names_from = query, values_from = n_trials, values_fill = 0, names_prefix = "query_")
-
-# compact summary: just the set of numbers each study/method asked for
-study_query_range <- td_all |>
-  group_by(dataset_id, method) |>
-  summarise(numbers_asked = paste(sort(unique(query)), collapse = ", "), .groups = "drop")
-```
-
-```{r dataset browser summary}
-# one row per dataset, computed from what's already loaded above (kl_data +
-# td_all) -- feeds the preview panel built into the "Datasets" filter below.
-# Built from kl_data (not kl_final) so this always matches exactly the set of
-# datasets the filter itself offers.
-dataset_kl_summary <- kl_data |>
-  group_by(dataset_id) |>
-  summarise(
-    n_subjects = n(),
-    age_min = { v <- suppressWarnings(min(age, na.rm = TRUE)); if (is.infinite(v)) NA_integer_ else v },
-    age_max = { v <- suppressWarnings(max(age, na.rm = TRUE)); if (is.infinite(v)) NA_integer_ else v },
-    methods = paste(sort(unique(method)), collapse = ", "),
-    languages = paste(sort(unique(na.omit(language))), collapse = ", "),
-    countries = paste(sort(unique(na.omit(country))), collapse = ", "),
-    n_pre = sum(kl_subset == "Pre-knower", na.rm = TRUE),
-    n_subset = sum(kl_subset == "Subset-knower", na.rm = TRUE),
-    n_cp = sum(kl_subset == "CP-knower", na.rm = TRUE),
-    n_classified = sum(!is.na(kl)),
-    n_with_hc = sum(!is.na(hc)),
-    .groups = "drop"
-  )
-
-dataset_trial_summary <- td_all |>
-  group_by(dataset_id) |>
-  summarise(
-    has_trial_data = TRUE,
-    n_trials = n(),
-    numbers_tested = paste(sort(unique(query)), collapse = ", "),
-    .groups = "drop"
-  )
-
-# use these functions to populate the dataset filter with badges denoting 
-# which dataset includes which task.
-dataset_ams_summary <- ams_data |>
-  group_by(dataset_id) |>
-  summarise(n_with_ams = n_distinct(subject_id), .groups = "drop")
-
-dataset_vm_summary <- vm_data |>
-  group_by(dataset_id) |>
-  summarise(n_with_vm = n_distinct(subject_id), .groups = "drop")
-
-# curated description/citation/link, filled in by hand from
-# data/study_metadata_template.csv -- most rows are still blank (only
-# ManyNumbers has real content so far), which the preview panel below shows
-# as the usual "no description on file yet" empty state
-study_metadata <- read.csv("study_metadata_template.csv", stringsAsFactors = FALSE, na.strings = "") |>
-  rename(title_override = title)
-
-dataset_browser_data <- dataset_kl_summary |>
-  left_join(dataset_trial_summary, by = "dataset_id") |>
-  mutate(has_trial_data = coalesce(has_trial_data, FALSE)) |>
-  left_join(dataset_ams_summary, by = "dataset_id") |>
-  left_join(dataset_vm_summary, by = "dataset_id") |>
-  mutate(n_with_ams = coalesce(n_with_ams, 0L), n_with_vm = coalesce(n_with_vm, 0L)) |>
-  left_join(study_metadata, by = "dataset_id") |>
-  arrange(title_override)
-```
-
-```{r}
-ojs_define(hc = hc)
-ojs_define(kl_data = kl_data)
-ojs_define(trial_data = trial_data)
-ojs_define(dataset_browser_data = dataset_browser_data)
-ojs_define(ams_data = ams_data)
-ojs_define(vm_data = vm_data)
+ojs_define(kl_data = numberbank$tables$kl_data)
+ojs_define(trial_data = numberbank$tables$trial_data)
+ojs_define(dataset_browser_data = numberbank$tables$dataset_browser_data)
+ojs_define(ams_data = numberbank$tables$ams_data)
+ojs_define(vm_data = numberbank$tables$vm_data)
+ojs_define(weber_data = numberbank$tables$weber_data)
+ojs_define(kl_check = numberbank$tables$kl_check)
+# which version the tables are from
+ojs_define(data_source = numberbank$source)
 ```
 
 ```{ojs}
@@ -524,15 +53,34 @@ fontSize = ".7rem"
 age_label = "Age (months)"
 filter_error = '<p class="filter-error"><i class="bi bi-exclamation-triangle"></i> No data found for selected filters</p>'
 
-kl = transpose(kl_data)
-tr = transpose(trial_data)
-ams = transpose(ams_data)
-vm = transpose(vm_data)
+// the processed tables and which version they're from, starting with those
+// loaded at render (replaced by the "Change data version" panel)
+mutable source = ({
+  ...data_source,
+  id: `numberbank-processed:${data_source.version}`,
+  kl: to_rows(kl_data),
+  tr: to_rows(trial_data),
+  ams: to_rows(ams_data),
+  vm: to_rows(vm_data),
+  weber: to_rows(weber_data),
+  kl_check: to_rows(kl_check),
+  dp: to_rows(dataset_browser_data)
+})
+
+// rows of a table passed from R by columns; a table the version doesn't have
+// (e.g. ams_data, vm_data) has no columns, which transpose can't handle
+to_rows = (columns) => columns && Object.keys(columns).length ? transpose(columns) : []
+
+kl = source.kl
+tr = source.tr
+ams = source.ams
+vm = source.vm
+weber = source.weber
 ```
 
 ```{ojs}
 // dataset preview panel, built into the "Datasets" filter below -----------
-dp_raw = transpose(dataset_browser_data)
+dp_raw = source.dp
 
 dp_pct = (part, whole) => whole > 0 ? Math.round((part / whole) * 100) : 0
 
@@ -798,6 +346,12 @@ function datasetPicker(datasets, defaultIds) {
 
 ::: {.panel-sidebar}
 
+```{ojs private-warning}
+// while private data (ManyNumbers) is shown, a warning at the top of the
+// sidebar, since the version info is down in the footer
+source.private ? html`<p class="private-warning"><i class="bi bi-lock"></i> Showing private ManyNumbers data: don't share these plots or downloads.</p>` : html``
+```
+
 __Facet by...__
 ```{ojs}
 // facets
@@ -813,7 +367,7 @@ fy = fs.filter(x => x !== "method").join("_") // fy = "language", "country", "la
 __Filter by...__
 ```{ojs}
 // age filter
-viewof ages = interval([d3.min(kl_data.age), d3.max(kl_data.age)],
+viewof ages = interval([d3.min(kl, d => d.age), d3.max(kl, d => d.age)],
                        {step: 1, label: "Age (months)"})
 
 // kl filter
@@ -835,7 +389,7 @@ cp_sort = (a, b) => {
   if (ia === -1 || ib === -1) return a.localeCompare(b);
   return ia - ib;
 }
-kl_vals = Array.from(new Set(kl_data.kl)).filter(v => v != null).sort(cp_sort) // options -- null excluded, it's not a selectable knower level
+kl_vals = Array.from(new Set(kl.map(d => d.kl))).filter(v => v != null).sort(cp_sort) // options -- null excluded, it's not a selectable knower level
 kl_defs = kl_vals.filter(s => /^[123C]/.test(s)) // default
 viewof kls = withAllNoneButtons(Inputs.select(kl_vals, {label: "Knower levels", multiple: true, value: kl_defs}), kl_vals)
 
@@ -844,22 +398,22 @@ viewof kl_sub = Inputs.checkbox(["Group non-CP-knowers together"])
 kl_y = kl_sub.length ? "kl_subset" : "kl"
 
 // method filter (titrated vs. non-titrated)
-method_vals = Array.from(new Set(kl_data.method)).sort() // options
+method_vals = Array.from(new Set(kl.map(d => d.method))).sort() // options
 viewof methods = Inputs.checkbox(method_vals, {label: "Method", value: method_vals})
 
 // language filter
-lang_vals = Array.from(new Set(kl_data.language_countries)).sort() // options
+lang_vals = Array.from(new Set(kl.map(d => d.language_countries))).sort() // options
 lang_defs = lang_vals.filter(s => /English/.test(s))
 viewof langs = withAllNoneButtons(Inputs.select(lang_vals, {label: "Languages", multiple: true, value: lang_defs}), lang_vals)
 
 // country filter f
-country_vals = Array.from(new Set(kl_data.country_languages)).sort() // options
+country_vals = Array.from(new Set(kl.map(d => d.country_languages))).sort() // options
 country_defs = country_vals.filter(s => /English/.test(s))
 viewof countries = withAllNoneButtons(Inputs.select(country_vals, {label: "Countries", multiple: true, value: country_defs}), country_vals)
 
 // dataset filter -- checkbox list with an inline per-study preview
 // (dp_datasets/datasetPicker are defined above, before the sidebar)
-dataset_vals = Array.from(new Set(kl_data.dataset_id)).sort() // options
+dataset_vals = Array.from(new Set(kl.map(d => d.dataset_id))).sort() // options
 dataset_defs = dataset_vals // default
 viewof datasets = {
   const label = html`Datasets`;
@@ -941,13 +495,15 @@ function exportView(viewLabel, baseVar, rows, extraLines = []) {
   const rCode = `# Numberbank -- ${viewLabel}
 # Generated ${new Date().toISOString()} from the filters selected on this page.
 #
-# This reproduces the *live* filtered subset from the pipeline (needs the
-# numberbank-2026 repo and Redivis access -- see data/load_numberbank.R).
-# For a fixed snapshot of exactly what you saw, use the CSV downloaded
-# alongside this file instead -- the live data may have grown since then.
+# This reproduces the filtered subset from the same version of the data that
+# the page was showing: ${source.name} ${source.version}${source.raw_version ? ` (processed from
+# Numberbank ${source.raw_version})` : ""}, ${source.url}
+# Reading it needs the redivis R package.
 
-source("data/load_numberbank.R")
 library(dplyr)
+
+dataset <- redivis::redivis$organization("datapages")$dataset("numberbank_processed:6d3c", version = "${source.version}")
+${baseVar} <- dataset$table("${baseVar}")$to_tibble()
 
 ${viewLabel}_data <- ${buildFilterRCode(baseVar, extraLines)}
 `;
@@ -1051,6 +607,189 @@ kl_found ? Plot.plot({
   ]
 }) : html``
 ```
+
+### Plots -- Accuracy
+
+::: {.disclaimer}
+{{< include md/disclaimer-items.md >}}
+:::
+
+```{ojs}
+{
+  const btn = html`<button type="button" class="export-btn" ${tr_found ? "" : "disabled"}>Export this view</button>`;
+  btn.addEventListener("click", () => exportView("give_n_accuracy", "trial_data", trf));
+  return html`<div class="export-row">${btn}<p class="export-note">Downloads a CSV of the ${trf.length} trials these plots are computed from, plus an R script that reproduces this filtered selection.</p></div>`;
+}
+```
+
+```{ojs}
+html`${tr_found ? '' : filter_error}`
+```
+
+```{ojs}
+// Give-N accuracy: a trial is correct when the child gave exactly the number
+// asked for. One row per child and testing session (gn_subj), and per child,
+// session and number asked (gn_subj_query)
+gn_correct = d => d.response === d.query ? 1 : 0
+
+gn_subj = Array.from(
+  d3.group(trf, d => d.dataset_id, d => d.subject_id, d => d.age),
+  ([dataset_id, subjects]) => Array.from(subjects, ([subject_id, ages]) =>
+    Array.from(ages, ([age, trials]) => ({
+      ...trials[0], // the session's dataset, language, country, method, kl, ...
+      trials: trials.length,
+      accuracy: d3.mean(trials, gn_correct)
+    }))).flat()).flat()
+
+gn_subj_query = Array.from(
+  d3.group(trf, d => d.dataset_id, d => d.subject_id, d => d.age, d => d.query),
+  ([dataset_id, subjects]) => Array.from(subjects, ([subject_id, ages]) =>
+    Array.from(ages, ([age, queries]) => Array.from(queries, ([query, trials]) => ({
+      ...trials[0],
+      trials: trials.length,
+      accuracy: d3.mean(trials, gn_correct)
+    }))).flat()).flat()).flat()
+
+// the average over children in each 6-month age bin, drawn as a line
+gn_age_bin = 6
+```
+
+```{ojs}
+// overall accuracy over age
+tr_found ? Plot.plot({
+  title: "Give-N accuracy over age",
+  style: { fontFamily: fontFamily, fontSize: fontSize },
+  marginRight: 100,
+  color: { legend: true, domain: klfv },
+  x: { label: age_label, grid: true, inset: 10, line: true, labelAnchor: "center", labelArrow: "none" },
+  y: { label: "Proportion correct", grid: true, domain: [0, 1], inset: 5, line: true, labelAnchor: "center", labelArrow: "none" },
+  facet: { label: null },
+  marks: [
+    Plot.dot(gn_subj, {
+      x: "age", y: "accuracy", fill: kl_y, fx: fx, fy: fy, r: 2, fillOpacity: 0.5,
+      channels: { participant: "subject_id", dataset: "dataset_id", trials: "trials" }, tip: { format: { fx: false, fy: false } }
+    }),
+    Plot.lineY(gn_subj, Plot.binX({ y: "mean" }, {
+      x: "age", y: "accuracy", fx: fx, fy: fy, interval: gn_age_bin, stroke: "black", strokeWidth: 2
+    }))
+  ]
+}) : html``
+```
+
+```{ojs}
+// how the next two plots (accuracy by number asked for, and the heat map of
+// numbers given) are split into panels
+viewof gn_heat_split = Inputs.radio(["Age group", "Knower level", "Age group × knower level"],
+                                    { label: "Split by", value: "Age group" })
+```
+
+```{ojs}
+// accuracy for each number asked for, split by age group and/or knower level
+// (panels as in the heat map below)
+tr_found ? Plot.plot({
+  title: `Give-N accuracy by number asked for, by ${gn_heat_split.toLowerCase()}`,
+  style: { fontFamily: fontFamily, fontSize: fontSize },
+  width: Math.max(640, Math.min(1200, gn_heat_cols * 190)),
+  height: 90 + gn_heat_rows * 190,
+  marginRight: gn_heat_rows > 1 ? 100 : 20,
+  color: { legend: true, domain: klfv },
+  x: { type: "point", label: "Number asked for", domain: gn_heat_queries, inset: 8, labelAnchor: "center", labelArrow: "none" },
+  y: { label: "Proportion correct", grid: true, domain: [0, 1], labelAnchor: "center", labelArrow: "none" },
+  fx: { label: null, domain: gn_heat_by_age ? gn_heat_ages : gn_heat_kls },
+  fy: { label: null, domain: gn_heat_rows > 1 ? gn_heat_kls : undefined },
+  facet: { label: null },
+  marks: [
+    Plot.frame({ stroke: "#ddd" }),
+    // in knower-level panels, a dotted line at the level's number (e.g. 2
+    // for 2-knowers); none for CP-, subset- and 0-knowers
+    gn_heat_by_kl ? Plot.ruleX(
+      gn_heat_kls.map(kl => ({ kl, n: parseInt(kl) })).filter(d => gn_heat_queries.includes(d.n)), {
+        x: "n",
+        fx: gn_heat_by_age ? undefined : "kl",
+        fy: gn_heat_rows > 1 ? "kl" : undefined,
+        stroke: "black", strokeDasharray: "2,3", strokeWidth: 1.5
+      }) : null,
+    Plot.dot(gn_subj_query, {
+      x: "query", y: "accuracy", fill: kl_y, r: 2, fillOpacity: 0.3,
+      fx: d => gn_heat_by_age ? gn_age_group(d) : d[kl_y],
+      fy: gn_heat_rows > 1 ? d => d[kl_y] : undefined,
+      channels: { participant: "subject_id", dataset: "dataset_id", trials: "trials", "age (months)": "age" },
+      tip: { format: { fx: false, fy: false, y: ".2f" } }
+    }),
+    Plot.lineY(gn_subj_query, Plot.groupX({ y: "mean" }, {
+      x: "query", y: "accuracy",
+      fx: d => gn_heat_by_age ? gn_age_group(d) : d[kl_y],
+      fy: gn_heat_rows > 1 ? d => d[kl_y] : undefined,
+      stroke: "black", strokeWidth: 2
+    }))
+  ]
+}) : html``
+```
+
+```{ojs}
+// a child's age group: whole years, 6 and older together
+gn_age_group = d => d.age < 24 ? "Under 2" : d.age >= 72 ? "6+ years" : `${Math.floor(d.age / 12)} years`
+gn_heat_by_age = gn_heat_split !== "Knower level"
+gn_heat_by_kl = gn_heat_split !== "Age group"
+gn_heat_panel = d => [gn_heat_by_age ? gn_age_group(d) : null, gn_heat_by_kl ? d[kl_y] : null]
+
+// one row per panel, number asked and number given: the share of the
+// trials asking for that number (in that panel) where the child gave that
+// number, so each column adds up to 1
+gn_heat = Array.from(
+  d3.group(trf, d => gn_heat_panel(d).join("|"), d => d.query),
+  ([panel, queries]) => Array.from(queries, ([query, trials]) => {
+    const [age_group, kl] = gn_heat_panel(trials[0])
+    const children = new Set(trials.map(d => `${d.dataset_id}|${d.subject_id}|${d.age}`)).size
+    return Array.from(d3.rollup(trials, v => v.length, d => d.response), ([response, count]) => ({
+      age_group, kl, query, response, count, trials: trials.length, children,
+      proportion: count / trials.length
+    }))
+  }).flat()).flat()
+
+gn_heat_ages = d3.sort(new Set(gn_heat.map(d => d.age_group)), a => a === "Under 2" ? -1 : parseInt(a))
+gn_heat_kls = klfv.filter(k => gn_heat.some(d => d.kl === k))
+gn_heat_queries = d3.sort(new Set(trf.map(d => d.query)))
+gn_heat_responses = d3.range(d3.max(trf, d => Math.max(d.response, d.query)) ?? 0, -1, -1)
+gn_heat_cols = gn_heat_by_age ? gn_heat_ages.length : gn_heat_kls.length
+gn_heat_rows = gn_heat_by_age && gn_heat_by_kl ? gn_heat_kls.length : 1
+```
+
+```{ojs}
+tr_found ? Plot.plot({
+  title: `Number given for each number asked for, by ${gn_heat_split.toLowerCase()}`,
+  style: { fontFamily: fontFamily, fontSize: fontSize },
+  width: Math.max(640, Math.min(1200, gn_heat_cols * 190)),
+  height: 90 + gn_heat_rows * 190,
+  marginRight: gn_heat_rows > 1 ? 100 : 20,
+  padding: 0,
+  color: { type: "linear", scheme: "blues", domain: [0, 1], legend: true, label: "Proportion of trials" },
+  x: { label: "Number asked for", domain: gn_heat_queries, tickSize: 0 },
+  y: { label: "Number given", domain: gn_heat_responses, tickSize: 0 },
+  fx: { label: null, domain: gn_heat_by_age ? gn_heat_ages : gn_heat_kls },
+  fy: { label: null, domain: gn_heat_rows > 1 ? gn_heat_kls : undefined },
+  facet: { label: null },
+  marks: [
+    Plot.cell(gn_heat, {
+      x: "query", y: "response",
+      fx: gn_heat_by_age ? "age_group" : "kl",
+      fy: gn_heat_rows > 1 ? "kl" : undefined,
+      fill: "proportion",
+      inset: 0.5,
+      channels: { trials: "count", "trials asking for this number": "trials", children: "children" },
+      tip: { format: { fx: false, fy: false } }
+    }),
+    // correct answers, in the columns with data
+    Plot.cell(d3.groups(gn_heat, d => `${d.age_group}|${d.kl}|${d.query}`).map(([, v]) => v[0]), {
+      x: "query", y: "query",
+      fx: gn_heat_by_age ? "age_group" : "kl",
+      fy: gn_heat_rows > 1 ? "kl" : undefined,
+      stroke: "black", strokeWidth: 1, fill: "none"
+    })
+  ]
+}) : html``
+```
+
 
 ### Data -- Knower levels
 
@@ -1206,7 +945,9 @@ hc_found ? Plot.plot({
       y: "hc",
       fill: "black",
       fx: fx,
-      fy: fy
+      fy: fy,
+      channels: { participant: "subject_id", dataset: "dataset_id", "knower level": "kl" },
+      tip: { format: { fx: false, fy: false } }
     })
   ]
 }) : html``
@@ -1284,6 +1025,13 @@ amsf = ams.filter(d => kls.includes(d.kl))
           .filter(d => d.age >= ages[0] && d.age <= ages[1])
 
 ams_found = amsf.length > 0
+
+// Weber fractions of the participants shown, with the same filters
+weberf = weber.filter(d => kls.includes(d.kl))
+              .filter(d => langs.includes(d.language_countries))
+              .filter(d => countries.includes(d.country_languages))
+              .filter(d => datasets.includes(d.dataset_id))
+              .filter(d => d.age >= ages[0] && d.age <= ages[1])
 ```
 
 ```{ojs}
@@ -1303,11 +1051,9 @@ html`${ams_found ? '' : filter_error}`
 // plus the demographics/knower-level carried on every trial row
 ams_subj = Array.from(
   d3.rollup(amsf, v => ({
-    accuracy: d3.mean(v, d => d.accuracy),
-    age: v[0].age,
-    dataset_id: v[0].dataset_id,
-    kl: v[0].kl,
-    kl_subset: v[0].kl_subset
+    ...v[0], // the child's dataset, age, language, country, knower level, ...
+    trials: v.length,
+    accuracy: d3.mean(v, d => d.accuracy)
   }), d => d.subject_id),
   ([subject_id, d]) => ({ subject_id, ...d })
 )
@@ -1335,16 +1081,31 @@ ams_found ? Plot.plot({
 ```
 
 ```{ojs}
-// accuracy by numerical ratio -- the canonical Dot Comparison psychometric curve
+// accuracy by numerical ratio -- the canonical Dot Comparison psychometric curve.
+// One row per child and ratio (ams_subj_ratio), drawn as light dots, under
+// the average over all trials
+ams_subj_ratio = Array.from(
+  d3.group(amsf, d => d.subject_id, d => d.numRatio),
+  ([subject_id, ratios]) => Array.from(ratios, ([numRatio, v]) => ({
+    ...v[0], // the child's dataset, age, language, country, knower level, ...
+    trials: v.length,
+    accuracy: d3.mean(v, d => d.accuracy)
+  }))).flat()
+
 ams_found ? Plot.plot({
   title: "Dot Comparison accuracy by numerical ratio",
   style: { fontFamily: fontFamily, fontSize: fontSize },
   marginRight: 100,
-  x: { label: "Numerical ratio (smaller / larger)", grid: true, domain: [0.4, 1], labelAnchor: "center", labelArrow: "none" },
+  x: { label: "Numerical ratio (larger / smaller)", grid: true, labelAnchor: "center", labelArrow: "none" },
   y: { label: "Proportion correct", grid: true, domain: [0, 1], labelAnchor: "center", labelArrow: "none" },
   facet: { label: null },
   marks: [
     Plot.ruleY([0.5], { stroke: "gray", strokeDasharray: "4,2" }),
+    Plot.dot(ams_subj_ratio, {
+      x: "numRatio", y: "accuracy", fy: fy, fill: "gray", fillOpacity: 0.4, r: 3,
+      channels: { participant: "subject_id", dataset: "dataset_id", trials: "trials", "knower level": "kl", "age (months)": "age" },
+      tip: { format: { fx: false, fy: false, y: ".2f" } }
+    }),
     Plot.lineY(amsf, Plot.groupX({ y: "mean" }, { x: "numRatio", y: "accuracy", fy: fy, stroke: "black" })),
     Plot.dot(amsf, Plot.groupX({ y: "mean" }, { x: "numRatio", y: "accuracy", fy: fy, fill: "black" }))
   ]
@@ -1365,7 +1126,37 @@ ams_found ? Plot.plot({
       x: "age",
       y: "accuracy",
       fill: "black",
-      fy: fy
+      fy: fy,
+      channels: { participant: "subject_id", dataset: "dataset_id", trials: "trials", "knower level": "kl" },
+      tip: { format: { fx: false, fy: false, y: ".2f" } }
+    })
+  ]
+}) : html``
+```
+
+```{ojs}
+// Weber fraction over age: the DeWind et al. (2015) model fitted to each
+// participant's trials, as in the sites' own Weber fraction files. Smaller =
+// more precise. Participants whose choices didn't depend on number (number
+// coefficient <= 0) have no Weber fraction and aren't shown
+weber_shown = weberf.filter(d => d.w != null)
+weber_missing = weberf.length - weber_shown.length
+
+weber_shown.length ? Plot.plot({
+  title: "Dot Comparison Weber fraction over age",
+  style: { fontFamily: fontFamily, fontSize: fontSize },
+  marginRight: 100,
+  x: { label: age_label, grid: true, inset: 10, line: true, labelAnchor: "center", labelArrow: "none" },
+  y: { label: "Weber fraction (w)", zero: true, tickFormat: ".2f", grid: true, inset: 5, line: true, labelAnchor: "center", labelArrow: "none" },
+  facet: { label: null },
+  marks: [
+    Plot.dot(weber_shown, {
+      x: "age",
+      y: "w",
+      fill: "black",
+      fy: fy,
+      channels: { participant: "subject_id", trials: "n_trials", "number coefficient": d => `${d.beta_num.toFixed(2)} (SE ${d.beta_num_se.toFixed(2)})` },
+      tip: { format: { fx: false, fy: false } }
     })
   ]
 }) : html``
@@ -1415,17 +1206,9 @@ ams_kl_found ? Plot.plot({
 
 ### Data
 
-```{ojs}
-ams_csv_url = URL.createObjectURL(new Blob([d3.csvFormat(ams)], { type: "text/csv" }))
-```
+[ManyNumbers data isn't public yet: this table shows only for Redivis accounts it's shared with. To download the trials shown in the plots, use "Export this view" on the Plots tab.]{.export-note}
 
-```{ojs}
-html`<p><a href="${ams_csv_url}" download="manynumbers_dotcomparison_trials.csv" class="btn btn-outline-primary"><i class="bi bi-download"></i> Download full Dot Comparison trial-level data (CSV)</a></p>`
-```
-
-```{ojs}
-Inputs.table(ams, { rows: 15 })
-```
+<iframe width="100%" height="800" allowfullscreen src="https://redivis.com/embed/tables/6a0j-ch93269sy"></iframe>
 
 :::
 
@@ -1466,11 +1249,9 @@ html`${vm_found ? '' : filter_error}`
 // demographics/knower-level carried on every trial row
 vm_subj = Array.from(
   d3.rollup(vmf, v => ({
-    accuracy: d3.mean(v, d => d.accuracy),
-    age: v[0].age,
-    dataset_id: v[0].dataset_id,
-    kl: v[0].kl,
-    kl_subset: v[0].kl_subset
+    ...v[0], // the child's dataset, age, language, country, knower level, ...
+    trials: v.length,
+    accuracy: d3.mean(v, d => d.accuracy)
   }), d => d.subject_id),
   ([subject_id, d]) => ({ subject_id, ...d })
 )
@@ -1498,18 +1279,77 @@ vm_found ? Plot.plot({
 ```
 
 ```{ojs}
-// accuracy by set size -- the Visual Memory analog of a psychometric curve
-vm_found ? Plot.plot({
-  title: "Visual Memory accuracy by set size",
+// Visual Memory items vary in two ways: objects (how many objects are
+// shown) and clicks (how many of them the child has to remember and click).
+// Accuracy by each, with one light dot per child (participant dots) under the
+// average over all trials, then by both together
+vm_by_child = key => Array.from(
+  d3.group(vmf, d => d.subject_id, d => d[key]),
+  ([subject_id, values]) => Array.from(values, ([value, v]) => ({
+    ...v[0], // the child's dataset, age, language, country, knower level, ...
+    trials: v.length,
+    accuracy: d3.mean(v, d => d.accuracy)
+  }))).flat()
+
+vm_accuracy_by = (key, title, label) => Plot.plot({
+  title,
   style: { fontFamily: fontFamily, fontSize: fontSize },
   marginRight: 100,
-  x: { label: "Set size (objects)", grid: true, inset: 10, labelAnchor: "center", labelArrow: "none" },
+  x: { label, grid: true, inset: 10, ticks: d3.sort(new Set(vmf.map(d => d[key]))), tickFormat: "d", labelAnchor: "center", labelArrow: "none" },
   y: { label: "Proportion correct", grid: true, domain: [0, 1], labelAnchor: "center", labelArrow: "none" },
   facet: { label: null },
   marks: [
     Plot.ruleY([0.5], { stroke: "gray", strokeDasharray: "4,2" }),
-    Plot.lineY(vmf, Plot.groupX({ y: "mean" }, { x: "clicks", y: "accuracy", fy: fy, stroke: "black" })),
-    Plot.dot(vmf, Plot.groupX({ y: "mean" }, { x: "clicks", y: "accuracy", fy: fy, fill: "black" }))
+    Plot.dot(vm_by_child(key), {
+      x: key, y: "accuracy", fy: fy, fill: "gray", fillOpacity: 0.4, r: 3,
+      channels: { participant: "subject_id", dataset: "dataset_id", trials: "trials", "knower level": "kl", "age (months)": "age" },
+      tip: { format: { fx: false, fy: false, y: ".2f" } }
+    }),
+    Plot.lineY(vmf, Plot.groupX({ y: "mean" }, { x: key, y: "accuracy", fy: fy, stroke: "black" })),
+    Plot.dot(vmf, Plot.groupX({ y: "mean" }, { x: key, y: "accuracy", fy: fy, fill: "black" }))
+  ]
+})
+```
+
+```{ojs}
+// accuracy by number of objects shown
+vm_found ? vm_accuracy_by("objects", "Visual Memory accuracy by number of objects", "Objects shown") : html``
+```
+
+```{ojs}
+// accuracy by number of objects to remember and click
+vm_found ? vm_accuracy_by("clicks", "Visual Memory accuracy by number of clicks", "Objects to remember (clicks)") : html``
+```
+
+```{ojs}
+// accuracy by clicks and objects together: one line per number of objects,
+// so each one's effect shows with the other held fixed. One row per
+// combination (and facet), averaged over all its trials
+vm_cells = Array.from(
+  d3.group(vmf, d => fy ? d[fy] : null, d => d.clicks, d => d.objects),
+  ([, by_clicks]) => Array.from(by_clicks, ([, by_objects]) => Array.from(by_objects, ([, v]) => ({
+    ...v[0],
+    trials: v.length,
+    children: new Set(v.map(d => d.subject_id)).size,
+    accuracy: d3.mean(v, d => d.accuracy)
+  }))).flat()).flat()
+
+vm_found ? Plot.plot({
+  title: "Visual Memory accuracy by clicks and objects",
+  style: { fontFamily: fontFamily, fontSize: fontSize },
+  marginRight: 100,
+  color: { type: "ordinal", scheme: "viridis", legend: true, label: "Objects shown", domain: d3.sort(new Set(vmf.map(d => d.objects))) },
+  x: { label: "Objects to remember (clicks)", grid: true, inset: 10, ticks: d3.sort(new Set(vmf.map(d => d.clicks))), tickFormat: "d", labelAnchor: "center", labelArrow: "none" },
+  y: { label: "Proportion correct", grid: true, domain: [0, 1], labelAnchor: "center", labelArrow: "none" },
+  facet: { label: null },
+  marks: [
+    Plot.ruleY([0.5], { stroke: "gray", strokeDasharray: "4,2" }),
+    Plot.lineY(d3.sort(vm_cells, d => d.clicks), { x: "clicks", y: "accuracy", z: "objects", stroke: "objects", fy: fy }),
+    Plot.dot(vm_cells, {
+      x: "clicks", y: "accuracy", fill: "objects", fy: fy, r: 4,
+      channels: { "objects shown": "objects", trials: "trials", children: "children" },
+      tip: { format: { fx: false, fy: false, y: ".2f", fill: false } }
+    })
   ]
 }) : html``
 ```
@@ -1528,7 +1368,9 @@ vm_found ? Plot.plot({
       x: "age",
       y: "accuracy",
       fill: "black",
-      fy: fy
+      fy: fy,
+      channels: { participant: "subject_id", dataset: "dataset_id", trials: "trials", "knower level": "kl" },
+      tip: { format: { fx: false, fy: false, y: ".2f" } }
     })
   ]
 }) : html``
@@ -1578,20 +1420,251 @@ vm_kl_found ? Plot.plot({
 
 ### Data
 
-```{ojs}
-vm_csv_url = URL.createObjectURL(new Blob([d3.csvFormat(vm)], { type: "text/csv" }))
-```
+[ManyNumbers data isn't public yet: this table shows only for Redivis accounts it's shared with. To download the trials shown in the plots, use "Export this view" on the Plots tab.]{.export-note}
 
-```{ojs}
-html`<p><a href="${vm_csv_url}" download="manynumbers_visualmemory_trials.csv" class="btn btn-outline-primary"><i class="bi bi-download"></i> Download full Visual Memory trial-level data (CSV)</a></p>`
-```
-
-```{ojs}
-Inputs.table(vm, { rows: 15 })
-```
+<iframe width="100%" height="800" allowfullscreen src="https://redivis.com/embed/tables/8vak-8wa3gg37v"></iframe>
 
 :::
 
 :::
+
+:::
+
+
+-----
+
+::: {.panel-input .data-source}
+
+__Data version__
+```{ojs data-version}
+// which version of the processed data the page is showing
+html`<p class="export-note">Showing <a href="${source.url}">${source.name} ${source.version}</a>${source.raw_version ? ` (from Numberbank ${source.raw_version})` : ""}${source.mn ? html` with <a href="${source.mn.url}">${source.mn.name} ${source.mn.tag}</a>` : ""}${source.private ? html`<br><strong>Private data: don't share these plots or downloads.</strong>` : ""}</p>`
+```
+
+<i class="bi bi-shuffle"></i> _Change data version..._<br>[Numberbank versions load without an account. ManyNumbers data is private: sign in with a Redivis account it's shared with to add it.]{.export-note}
+
+::: {.data-source-inputs}
+
+```{ojs select-version}
+// released versions of the public Numberbank data, latest first, starting on
+// the one being shown
+viewof version = Inputs.select(versions, {
+  label: "Numberbank version",
+  format: v => `${v.tag}${v.raw_version ? ` (Numberbank ${v.raw_version})` : ""}`,
+  value: versions.find(v => v.tag === source.version) ?? versions[0],
+  disabled: versions.length < 2
+})
+```
+
+```{ojs select-mn-version}
+// ManyNumbers data to add on top (private; listed once signed in)
+mn_options = [null, ...mn_versions]
+viewof mn_version = Inputs.select(mn_options, {
+  label: "ManyNumbers data",
+  format: v => v ? v.tag : (mn_versions.length ? "none" : "sign in to add"),
+  value: mn_options.find(v => v?.tag === source.mn?.tag) ?? null,
+  disabled: !mn_versions.length
+})
+```
+
+```{ojs switch-version}
+// replaces all the tables with those of the selected versions; the filters
+// reset to their values
+viewof switch_version = Inputs.button("Load", {
+  disabled: !version || (version.tag === source.version && (mn_version?.tag ?? null) === (source.mn?.tag ?? null) && !source.local),
+  reduce: async () => {
+    mutable load_status = `Loading Numberbank ${version.tag}${mn_version ? ` and ManyNumbers ${mn_version.tag}` : ""}...`
+    try {
+      mutable source = await getSource(version, mn_version)
+      mutable load_status = ""
+    } catch (e) {
+      mutable load_status = `Couldn't load: ${e.message}`
+    }
+  }
+})
+```
+
+```{ojs sign-in}
+// signing in to Redivis lists the ManyNumbers versions, for people the
+// private dataset is shared with
+viewof sign_in = Inputs.button(mn_versions.length ? "Signed in to Redivis" : "Sign in for ManyNumbers data", {
+  disabled: mn_versions.length > 0,
+  reduce: async () => {
+    mutable load_status = "Signing in to Redivis..."
+    try {
+      await redivis.authorize()
+      const vs = await getManyNumbersVersions()
+      mutable mn_versions = vs
+      mutable load_status = vs.length
+        ? `Choose a ManyNumbers version to add, then Load.`
+        : "Signed in, but you don't have access to the ManyNumbers data. Ask for manynumbers-processed-private to be shared with you on Redivis."
+    } catch (e) {
+      mutable load_status = `Couldn't sign in: ${e.message}`
+    }
+  }
+})
+```
+
+```{ojs load-status}
+mutable load_status = ""
+html`<p class="export-note">${load_status}</p>`
+```
+
+:::
+
+```{ojs redivis}
+//| output: false
+
+// the public Numberbank tables are read straight from Redivis' API without
+// logging in; the private ManyNumbers ones through the Redivis client after
+// signing in
+redivis_api = "https://redivis.com/api/v1"
+processed_dataset = "datapages.numberbank_processed:6d3c"
+mn_dataset = "manynumbers_processed_private:bec3"
+redivis = import("https://cdn.jsdelivr.net/npm/redivis@0.4.2/+esm")
+
+table_names = ["kl_data", "trial_data", "ams_data", "vm_data", "weber_data", "dataset_browser_data", "kl_check"]
+
+// the raw Numberbank version a version was processed from, from its release
+// notes ("Processed from Numberbank v2.1")
+raw_version_of = (notes) => (notes || "").match(/Numberbank (v[0-9.]+)/)?.[1] || ""
+
+// released versions of the public processed dataset, latest first
+versions = {
+  try {
+    const res = await fetch(`${redivis_api}/datasets/${processed_dataset}/versions`)
+    if (!res.ok) throw new Error(res.statusText)
+    const vs = (await res.json()).results.filter(v => v.isReleased && !v.isDeleted)
+    return Promise.all(d3.sort(vs, v => -v.index).map(async v => {
+      const r = await fetch(`${redivis_api}${v.uri}`)
+      const notes = r.ok ? (await r.json()).releaseNotes : ""
+      return {
+        tag: v.tag,
+        ref: v.datasetUri.replace(/^\/datasets\//, ""), // e.g. datapages.numberbank_processed:6d3c:v1_0
+        url: v.url,
+        raw_version: raw_version_of(notes)
+      }
+    }))
+  } catch (e) {
+    // only the version loaded at render is available
+    return [{ tag: data_source.version, raw_version: data_source.raw_version, url: data_source.url }]
+  }
+}
+
+// released versions of the private ManyNumbers dataset that the signed-in
+// user can read, latest first (none if it isn't shared with them). The
+// unreleased draft ("next", where scripts/upload_processed.R --add puts new
+// sites) is listed first, for people with edit access to the dataset: Redivis
+// only shows it to them
+mutable mn_versions = []
+
+async function getManyNumbersVersions() {
+  let dataset
+  try {
+    dataset = await redivis.organization("datapages").dataset(mn_dataset).get()
+  } catch (e) {
+    if ([401, 403, 404].includes(e.status)) return []
+    throw e
+  }
+  const vs = (await dataset.listVersions()).filter(v => !v.properties.isDeleted)
+  return d3.sort(vs, v => -v.properties.index).map(v => ({
+    tag: v.properties.isReleased ? v.properties.tag : "draft (unreleased)",
+    url: v.properties.url,
+    dataset: v.dataset()
+  }))
+}
+
+// all rows of each table of a public version, by name; tables it doesn't have
+// have no rows
+async function getPublicTables(version) {
+  return Object.fromEntries(await Promise.all(table_names.map(async name => {
+    const res = await fetch(`${redivis_api}/tables/${version.ref}.${name}/rows`)
+    if (res.status === 404) return [name, []]
+    if (!res.ok) throw new Error(`${name}: ${res.statusText}`)
+    const text = await res.text()
+    return [name, text.split("\n").filter(line => line).map(line => JSON.parse(line))]
+  })))
+}
+
+// all rows of each table of a ManyNumbers version, by name -- only its
+// ManyNumbers rows, in case a version also holds other datasets' rows
+async function getManyNumbersTables(mn) {
+  const dataset = await mn.dataset.get()
+  const present = new Set((await dataset.listTables()).map(t => t.name))
+  return Object.fromEntries(await Promise.all(table_names.map(async name => {
+    const rows = present.has(name) ? await dataset.table(name).toRowsArray({ temporal: false }) : []
+    return [name, rows.filter(d => d.dataset_id == null || d.dataset_id === "ManyNumbers")]
+  })))
+}
+
+// the "language – its countries" and "country – its languages" filter labels,
+// rebuilt once ManyNumbers rows are added to a public version, as
+// data/process_numberbank.R builds them from all datasets together: each
+// public label keeps its order, with new ManyNumbers countries/languages
+// appended. Dot Comparison/Visual Memory rows get the country labels only if
+// their language and country appear in the Give-N data, as in R.
+function relabel(tables, base) {
+  const name = v => v == null ? "NA" : String(v)
+  const base_rows = [...base.kl_data, ...base.trial_data]
+  const labels = (key, item, col) => {
+    const m = new Map()
+    for (const d of base_rows) {
+      if (!m.has(name(d[key]))) m.set(name(d[key]), { label: d[col], items: new Set() })
+      m.get(name(d[key])).items.add(name(d[item]))
+    }
+    return m
+  }
+  const by_language = labels("language", "country", "language_countries")
+  const by_country = labels("country", "language", "country_languages")
+  const extend = (m, key, item) => {
+    const e = m.get(key)
+    if (!e) m.set(key, { label: `${key} – ${item}`, items: new Set([item]) })
+    else if (!e.items.has(item)) { e.items.add(item); e.label = `${e.label}, ${item}` }
+  }
+  const pairs = new Set(base_rows.map(d => `${name(d.language)}\n${name(d.country)}`))
+  for (const d of [...tables.kl_data, ...tables.trial_data]) {
+    if (d.dataset_id !== "ManyNumbers") continue
+    const l = name(d.language), c = name(d.country)
+    extend(by_language, l, c)
+    extend(by_country, c, l)
+    pairs.add(`${l}\n${c}`)
+  }
+  for (const rows of [tables.kl_data, tables.trial_data, tables.ams_data, tables.vm_data, tables.weber_data]) {
+    for (const d of rows) {
+      const l = name(d.language), c = name(d.country), known = pairs.has(`${l}\n${c}`)
+      d.language_countries = by_language.get(l)?.label ?? null
+      d.country_languages = known ? by_country.get(c).label : null
+      d.language_country = known ? `${l}\n${c}` : null
+    }
+  }
+}
+
+// sorts nulls last and strings by code unit, as dplyr::arrange does by default
+ascending_nulls_last = (a, b) =>
+  a == null ? (b == null ? 0 : 1) : b == null ? -1 : a < b ? -1 : a > b ? 1 : 0
+
+// the tables of a public version, plus those of a ManyNumbers version if one
+// is given, in the shape of `source` above. redivis doesn't keep row order,
+// so the rows are sorted as data/load_numberbank.R sorts them
+async function getSource(version, mn) {
+  const [t, m] = await Promise.all([getPublicTables(version), mn ? getManyNumbersTables(mn) : null])
+  if (m) {
+    const base = { kl_data: t.kl_data, trial_data: t.trial_data }
+    for (const name of table_names) t[name] = [...t[name].filter(d => d.dataset_id !== "ManyNumbers"), ...m[name]]
+    relabel(t, base)
+  }
+  t.kl_data.sort((a, b) => ascending_nulls_last(a.language, b.language) ||
+                           ascending_nulls_last(a.kl, b.kl) ||
+                           ascending_nulls_last(a.age, b.age))
+  t.dataset_browser_data.sort((a, b) => ascending_nulls_last(a.title_override, b.title_override))
+  return {
+    name: "numberbank-processed", version: version.tag, raw_version: version.raw_version, url: version.url,
+    mn: mn ? { name: "manynumbers-processed-private", tag: mn.tag, url: mn.url } : null,
+    private: !!mn,
+    kl: t.kl_data, tr: t.trial_data, ams: t.ams_data, vm: t.vm_data, weber: t.weber_data, dp: t.dataset_browser_data,
+    kl_check: t.kl_check
+  }
+}
+```
 
 :::
